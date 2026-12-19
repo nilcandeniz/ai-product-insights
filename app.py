@@ -18,6 +18,9 @@ import streamlit as st
 
 from src.ai_analyzer import (STATUS_NOT_CACHED, STATUS_OK, AnalysisCache, AnalyzerError, analyze_reviews,
                              get_model_name)
+from src.chat_engine import (SUGGESTED_QUESTIONS, ExecutiveReport, answer_question,
+                             build_analysis_context, compute_topic_priorities, context_to_text,
+                             generate_executive_report, report_to_markdown)
 from src.data_loader import DataValidationError, load_and_clean
 from src.visualizer import (SENTIMENT_ORDER, compute_kpis, product_score_chart,
                             rating_sentiment_heatmap, sentiment_distribution_chart,
@@ -57,8 +60,13 @@ def reset_if_source_changed(file_bytes: bytes, filename: str) -> None:
     signature = hashlib.md5(file_bytes).hexdigest() + filename
     if st.session_state.get("source_signature") != signature:
         st.session_state["source_signature"] = signature
-        st.session_state.pop("analyzed", None)
-        st.session_state.pop("stats", None)
+        clear_results()
+
+
+def clear_results() -> None:
+    """Analize bağlı her şeyi sıfırlar: yeni veri = yeni rapor, yeni sohbet."""
+    for key in ("analyzed", "stats", "report", "chat_history", "pending_question"):
+        st.session_state.pop(key, None)
 
 
 # ---------------------------------------------------------------------------
@@ -82,6 +90,7 @@ def run_analysis(clean_df: pd.DataFrame, offline: bool) -> None:
         return
 
     progress.empty()
+    clear_results()  # Eski rapor/sohbet yeni analizle uyuşmayabilir
     st.session_state["analyzed"] = analyzed
     st.session_state["stats"] = stats
 
@@ -223,6 +232,153 @@ def render_table_tab(df: pd.DataFrame) -> None:
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
+PRIORITY_BADGES = {"Yüksek": "🔴 Yüksek", "Orta": "🟠 Orta", "Düşük": "🟢 Düşük"}
+
+
+def get_context_text(df: pd.DataFrame) -> str | None:
+    """Rapor ve sohbetin ortak bağlamı. Analiz edilmiş yorum yoksa None."""
+    try:
+        return context_to_text(build_analysis_context(df))
+    except AnalyzerError:
+        return None
+
+
+def render_priority_table(df: pd.DataFrame) -> None:
+    st.subheader("🎯 Konu öncelik sıralaması")
+    st.caption("Öncelik skoru = negatif yorum sayısı × negatif oranı. Hem kaç müşteriyi "
+               "etkilediğini hem de konunun ne kadar olumsuz algılandığını birlikte ölçer. "
+               "Bu tablo yapay zeka ile değil, doğrudan veriden hesaplanır.")
+    table = compute_topic_priorities(df)
+    table["negatif_yuzde"] = table["negatif_orani"] * 100
+    st.dataframe(
+        table.drop(columns=["negatif_orani"]),
+        hide_index=True,
+        column_order=["konu", "oncelik_skoru", "negatif", "yorum_sayisi", "negatif_yuzde",
+                      "ortalama_puan"],
+        column_config={
+            "konu": "Konu",
+            "oncelik_skoru": st.column_config.NumberColumn("Öncelik skoru", format="%.2f"),
+            "negatif": "Negatif",
+            "yorum_sayisi": "Toplam yorum",
+            "negatif_yuzde": st.column_config.ProgressColumn("Negatif oranı", min_value=0,
+                                                             max_value=100, format="%%%.0f"),
+            "ortalama_puan": st.column_config.NumberColumn("Ort. puan", format="%.2f ★"),
+        },
+    )
+
+
+def render_report(report: ExecutiveReport) -> None:
+    st.subheader("Yönetici özeti")
+    st.info(report.yonetici_ozeti)
+
+    st.subheader("Öncelikli aksiyonlar")
+    for i, item in enumerate(report.oncelikli_aksiyonlar, 1):
+        with st.container(border=True):
+            st.markdown(f"**{i}. {item.konu}** &nbsp; {PRIORITY_BADGES.get(item.oncelik.value, item.oncelik.value)}")
+            st.markdown(f"**Sorun:** {item.sorun}  \n**Kanıt:** {item.kanit}")
+            st.markdown(f"**Önerilen aksiyon:** {item.onerilen_aksiyon}")
+            st.caption(f"Sorumlu ekip: {item.sorumlu_ekip} · Başarı metriği: {item.basari_metrigi}")
+
+    left, right = st.columns(2)
+    with left:
+        st.subheader("Güçlü yanlar")
+        st.markdown("\n".join(f"- {s}" for s in report.guclu_yanlar))
+    with right:
+        st.subheader("İzlenecek metrikler")
+        st.markdown("\n".join(f"- {m}" for m in report.izlenecek_metrikler))
+
+
+def render_report_tab(df: pd.DataFrame, offline: bool) -> None:
+    context_text = get_context_text(df)
+    if context_text is None:
+        st.info("Rapor için önce yorumların başarıyla analiz edilmesi gerekiyor.")
+        return
+
+    render_priority_table(df)
+    st.divider()
+
+    context_key = hashlib.md5(context_text.encode("utf-8")).hexdigest()
+    if st.button("📝 Yönetici Raporunu Oluştur", type="primary"):
+        with st.spinner("Rapor hazırlanıyor..."):
+            try:
+                report, from_cache = generate_executive_report(df, offline=offline)
+            except AnalyzerError as err:
+                st.error(str(err))
+            except Exception as err:
+                st.error(f"Rapor oluşturulamadı: {err}")
+            else:
+                st.session_state["report"] = {"key": context_key, "from_cache": from_cache,
+                                              "data": report.model_dump(mode="json")}
+
+    stored = st.session_state.get("report")
+    if not stored or stored["key"] != context_key:
+        st.caption("Rapor, yukarıdaki öncelik tablosunu ve örnek şikâyetleri temel alarak "
+                   "yapay zeka tarafından yazılır (1 API isteği).")
+        return
+
+    report = ExecutiveReport.model_validate(stored["data"])
+    if stored["from_cache"]:
+        st.caption("⚡ Bu rapor önbellekten getirildi.")
+    render_report(report)
+    st.download_button("⬇️ Raporu indir (Markdown)",
+                       report_to_markdown(report, compute_kpis(df)).encode("utf-8"),
+                       file_name="yonetici_raporu.md", mime="text/markdown")
+
+
+def _queue_question(question: str) -> None:
+    """Önerilen soru düğmesine basılınca soruyu bir sonraki çalıştırmaya aktarır."""
+    st.session_state["pending_question"] = question
+
+
+def render_chat_tab(df: pd.DataFrame, offline: bool) -> None:
+    context_text = get_context_text(df)
+    if context_text is None:
+        st.info("Sohbet için önce yorumların başarıyla analiz edilmesi gerekiyor.")
+        return
+
+    history: list[dict] = st.session_state.setdefault("chat_history", [])
+    head, clear = st.columns([5, 1])
+    head.caption("Sorular, analiz edilmiş verinin özeti üzerinden yanıtlanır. "
+                 "Yapay zeka ham veriye ya da kod çalıştırmaya erişmez.")
+    if clear.button("🗑️ Temizle", disabled=not history):
+        history.clear()
+        st.rerun()
+
+    if not history:
+        st.markdown("**Örnek sorular:**")
+        cols = st.columns(2)
+        for i, question in enumerate(SUGGESTED_QUESTIONS):
+            cols[i % 2].button(question, key=f"suggest_{i}", on_click=_queue_question,
+                               args=(question,), width="stretch")
+
+    messages = st.container(height=420 if history else 120, border=True)
+    for msg in history:
+        messages.chat_message(msg["role"]).markdown(msg["content"])
+
+    question = st.chat_input("Analiz hakkında bir soru sorun...", max_chars=500)
+    question = question or st.session_state.pop("pending_question", None)
+    if not question:
+        return
+
+    messages.chat_message("user").markdown(question)
+    with messages.chat_message("assistant"):
+        with st.spinner("Yanıt hazırlanıyor..."):
+            try:
+                answer, from_cache = answer_question(question, context_text, history, offline=offline)
+            except (AnalyzerError, ValueError) as err:
+                st.error(str(err))
+                return
+            except Exception as err:
+                st.error(f"Yanıt alınamadı: {err}")
+                return
+        st.markdown(answer)
+        if from_cache:
+            st.caption("⚡ önbellekten")
+
+    history.append({"role": "user", "content": question})
+    history.append({"role": "assistant", "content": answer})
+
+
 def render_cleaning_report(report) -> None:
     with st.expander(f"🧹 Veri temizleme raporu: {report.initial_rows} → {report.final_rows} satır"):
         c1, c2, c3, c4 = st.columns(4)
@@ -282,16 +438,19 @@ def main() -> None:
     show_analysis_status()
     analyzed = st.session_state["analyzed"]
 
+    # key + on_change: seçili sekme session_state'te tutulur. Bu olmadan, rapor düğmesine
+    # basınca sayfa yeniden çalışıp ilk sekmeye ("Genel Bakış") geri dönüyordu.
     tab_overview, tab_table, tab_report, tab_chat = st.tabs(
-        ["📈 Genel Bakış", "🔍 Yorum Tablosu", "📝 Yönetici Raporu", "💬 Analizle Sohbet"])
+        ["📈 Genel Bakış", "🔍 Yorum Tablosu", "📝 Yönetici Raporu", "💬 Analizle Sohbet"],
+        key="active_tab", on_change="rerun")
     with tab_overview:
         render_overview_tab(analyzed)
     with tab_table:
         render_table_tab(analyzed)
     with tab_report:
-        st.info("Faz 6'da eklenecek: yapay zeka destekli, önceliklendirilmiş iyileştirme raporu.")
+        render_report_tab(analyzed, offline)
     with tab_chat:
-        st.info("Faz 6'da eklenecek: analiz özetiyle sohbet.")
+        render_chat_tab(analyzed, offline)
 
 
 if __name__ == "__main__":

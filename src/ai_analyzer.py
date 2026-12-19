@@ -173,28 +173,29 @@ def _status_code(exc: Exception) -> Optional[int]:
     return getattr(exc, "code", None)
 
 
-def call_gemini_with_retry(client, model: str, batch: list[dict],
-                           sleep: Callable[[float], None] = time.sleep) -> BatchAnalysis:
-    """Bir paketi analiz eder. Geçici hatalarda bekleyip tekrar dener."""
-    from google.genai import types
+def generate_with_retry(client, model: str, contents, config,
+                        schema: Optional[type[BaseModel]] = None,
+                        sleep: Callable[[float], None] = time.sleep):
+    """
+    Gemini'ye tek bir istek atar; geçici hatalarda (429/5xx, bozuk JSON, boş yanıt)
+    exponential backoff ile tekrar dener. Sınıflandırma, rapor ve sohbet hep bunu kullanır.
 
-    config = types.GenerateContentConfig(
-        system_instruction=SYSTEM_INSTRUCTION,
-        response_mime_type="application/json",
-        response_schema=BatchAnalysis,
-        temperature=0.0,  # Sınıflandırmada yaratıcılık değil tutarlılık istiyoruz
-    )
-    prompt = build_prompt(batch)
-
+    schema verilirse Pydantic nesnesi, verilmezse düz metin döndürür.
+    """
     for attempt in range(MAX_RETRIES + 1):
         try:
-            response = client.models.generate_content(model=model, contents=prompt, config=config)
+            response = client.models.generate_content(model=model, contents=contents, config=config)
+            if schema is None:
+                text = (response.text or "").strip()
+                if not text:
+                    raise ValueError("Model boş yanıt döndürdü")
+                return text
             parsed = response.parsed
             if parsed is None:  # SDK ayrıştıramadıysa ham metinden biz deneriz
-                parsed = BatchAnalysis.model_validate_json(response.text or "")
+                parsed = schema.model_validate_json(response.text or "")
             return parsed
 
-        except ValidationError as exc:
+        except (ValidationError, ValueError) as exc:
             # Model şemaya uymayan çıktı verdi: tekrar denemeye değer
             last_error: Exception = exc
         except Exception as exc:
@@ -211,6 +212,21 @@ def call_gemini_with_retry(client, model: str, batch: list[dict],
             sleep(wait)
 
     raise RuntimeError(f"{MAX_RETRIES} denemeden sonra başarısız: {last_error}")
+
+
+def call_gemini_with_retry(client, model: str, batch: list[dict],
+                           sleep: Callable[[float], None] = time.sleep) -> BatchAnalysis:
+    """Bir yorum paketini sınıflandırır."""
+    from google.genai import types
+
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM_INSTRUCTION,
+        response_mime_type="application/json",
+        response_schema=BatchAnalysis,
+        temperature=0.0,  # Sınıflandırmada yaratıcılık değil tutarlılık istiyoruz
+    )
+    return generate_with_retry(client, model, build_prompt(batch), config,
+                               schema=BatchAnalysis, sleep=sleep)
 
 
 # ---------------------------------------------------------------------------
