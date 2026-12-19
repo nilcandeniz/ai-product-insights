@@ -62,9 +62,11 @@ def _base_layout(fig: go.Figure, title: str, subtitle: Optional[str] = None,
         barcornerradius=4,
     )
     fig.update_xaxes(gridcolor=GRID_COLOR, zeroline=False, linecolor=GRID_COLOR,
-                     tickfont=dict(color=TEXT_SECONDARY))
+                     tickfont=dict(color=TEXT_SECONDARY), ticks="", automargin=True)
+    # automargin: kenar boşluğu en uzun eksen etiketine göre genişlesin. Streamlit içinde
+    # açıkça belirtilmezse "Teknik Servis ve Garanti" gibi uzun etiketler kesilebiliyor.
     fig.update_yaxes(gridcolor=GRID_COLOR, zeroline=False, linecolor=GRID_COLOR,
-                     tickfont=dict(color=TEXT_SECONDARY))
+                     tickfont=dict(color=TEXT_SECONDARY), ticks="", automargin=True, ticksuffix="  ")
     return fig
 
 
@@ -312,7 +314,7 @@ def rating_sentiment_heatmap(df: pd.DataFrame) -> go.Figure:
                  f"Uyum oranı: %{agreement:.0f} — köşegen dışındaki hücreler incelemeye değer",
                  height=360)
     fig.update_xaxes(showgrid=False, title="YZ'nin duygu tahmini",
-                     title_font=dict(color=TEXT_SECONDARY, size=12))
+                     title_font=dict(color=TEXT_SECONDARY, size=12), title_standoff=14)
     fig.update_yaxes(showgrid=False, title=None)
     return fig
 
